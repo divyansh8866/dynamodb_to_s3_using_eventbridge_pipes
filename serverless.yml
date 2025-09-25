@@ -17,14 +17,8 @@ provider:
   deploymentBucket:
     name: ${env:DEPLOYMENT_S3_BUCKET}
   stackTags:
-    jt-product: datateam-ai-agents-lakehouse
-    team: data-solutions
-    microservice: datainfrastructure
-    terraform: 'false'
-    role: serverless
-    serverless: 'true'
-    map-migrated: 'd-server-020fkgiz8eiwtv'
-    repository: ${env:CI_PROJECT_URL, "local"}
+    project: dynamodb_to_s3_cdc_capture
+
   iamRoleStatements:
     - Effect: Allow
       Action:
