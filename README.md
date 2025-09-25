@@ -1,6 +1,8 @@
 ## DynamoDB → S3 CDC Architecture (Diagram & Data Flow)
 
-![DynamoDB to S3 CDC Architecture](doc/dynamodb_to_s3.drawio.svg)
+![DynamoDB to S3 CDC Architecture](doc/thumbnail.jpg)
+
+This repository demonstrates a Change Data Capture (CDC) architecture for streaming updates from DynamoDB into Amazon S3 for downstream analytics. It showcases an end-to-end data flow where DynamoDB Streams emit item mutations, AWS Pipes capture and batch events, and Kinesis Data Firehose delivers them to S3. A Lambda transform converts DynamoDB images into newline-delimited JSON (NDJSON) format, ensuring compatibility with Hudi and other ingestion pipelines. Data lands in a raw zone on S3 using date-based partitioning (year=YYYY/month=MM/day=DD), providing operational simplicity while supporting re-partitioning by business keys for optimized query performance.
 
 - **Purpose**: Move change events from DynamoDB into S3 raw storage for downstream Hudi ingestion.
 - **Flow shown in the diagram**:
