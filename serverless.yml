@@ -1,0 +1,180 @@
+service: ${env:SERVICE_NAME}
+
+frameworkVersion: "3"
+
+plugins:
+  - serverless-dotenv-plugin
+  - serverless-deployment-bucket
+
+useDotenv: true
+
+
+provider:
+  name: aws
+  runtime: python3.11
+  stage: ${opt:stage, 'dev'}
+  region: ${env:REGION}
+  deploymentBucket:
+    name: ${env:DEPLOYMENT_S3_BUCKET}
+  stackTags:
+    jt-product: datateam-ai-agents-lakehouse
+    team: data-solutions
+    microservice: datainfrastructure
+    terraform: 'false'
+    role: serverless
+    serverless: 'true'
+    map-migrated: 'd-server-020fkgiz8eiwtv'
+    repository: ${env:CI_PROJECT_URL, "local"}
+  iamRoleStatements:
+    - Effect: Allow
+      Action:
+        - logs:CreateLogGroup
+        - logs:CreateLogStream
+        - logs:PutLogEvents
+      Resource: arn:aws:logs:*:*:*
+
+package:
+  individually: true
+  patterns:
+    - '!**/*'
+
+functions:
+  StreamTransformLambda:
+    name: ${env:SERVICE_NAME}-stream-transformer-${self:provider.stage}
+    handler: lambda/dynamodb_stream_data_deserializer.lambda_handler
+    description: "Firehose record transform - DynamoDB Streams deserializer"
+    timeout: 60
+    reservedConcurrency: 10
+    # inherits timeout/memory/env from provider
+    package:
+      patterns:
+        - 'lambda/dynamodb_stream_data_deserializer.py'
+
+resources:
+  Resources:
+
+    FirehoseRole:
+      Type: AWS::IAM::Role
+      Properties:
+        RoleName: ${env:SERVICE_NAME}-${self:provider.stage}-firehose-role
+        AssumeRolePolicyDocument:
+          Version: "2012-10-17"
+          Statement:
+            - Effect: Allow
+              Principal:
+                Service: firehose.amazonaws.com
+              Action: sts:AssumeRole
+        Policies:
+          - PolicyName: fh-s3-access
+            PolicyDocument:
+              Version: "2012-10-17"
+              Statement:
+                - Effect: Allow
+                  Action:
+                    - s3:PutObject
+                    - s3:AbortMultipartUpload
+                    - s3:ListBucketMultipartUploads
+                    - s3:ListBucket
+                  Resource:
+                    - arn:aws:s3:::${env:S3_BUCKET}
+                    - arn:aws:s3:::${env:S3_BUCKET}/*
+                - Effect: Allow
+                  Action:
+                    - logs:PutLogEvents
+                  Resource: "*"
+          - PolicyName: fh-lambda-access
+            PolicyDocument:
+              Version: "2012-10-17"
+              Statement:
+                - Effect: Allow
+                  Action:
+                    - lambda:InvokeFunction
+                    - lambda:GetFunctionConfiguration
+                  Resource:
+                    # unqualified function ARN
+                    - !GetAtt StreamTransformLambdaLambdaFunction.Arn
+                    - !Sub "${StreamTransformLambdaLambdaFunction.Arn}:*"
+
+    FirehoseToS3:
+      Type: AWS::KinesisFirehose::DeliveryStream
+      Properties:
+        DeliveryStreamName: ${env:SERVICE_NAME}-to-s3-${self:provider.stage}
+        DeliveryStreamType: DirectPut
+        ExtendedS3DestinationConfiguration:
+          BucketARN: arn:aws:s3:::${env:S3_BUCKET}
+          RoleARN: !GetAtt FirehoseRole.Arn
+
+          # S3 prefixes (match your console)
+          Prefix: "raw/${env:DYNAMODB_TABLE_NAME}/year=!{timestamp:yyyy}/month=!{timestamp:MM}/day=!{timestamp:dd}/"
+          ErrorOutputPrefix: "error/!{firehose:error-output-type}/${env:DYNAMODB_TABLE_NAME}/year=!{timestamp:yyyy}/month=!{timestamp:MM}/day=!{timestamp:dd}/"
+
+          # S3 buffering (match screenshot: 64 MiB, 60 s)
+          BufferingHints:
+            SizeInMBs: 64
+            IntervalInSeconds: 60
+
+          # Keep data uncompressed; set explicit file extension
+          CompressionFormat: UNCOMPRESSED
+          FileExtension: ".json"
+
+          # Lambda transform ON with 1 MiB / 60 s processor buffering
+          ProcessingConfiguration:
+            Enabled: true
+            Processors:
+              - Type: Lambda
+                Parameters:
+                  - ParameterName: LambdaArn
+                    # Use a versioned ARN for reliability; $LATEST shown in your console
+                    ParameterValue: !GetAtt StreamTransformLambdaLambdaFunction.Arn
+                  - ParameterName: BufferSizeInMBs
+                    ParameterValue: "1"
+                  - ParameterName: BufferIntervalInSeconds
+                    ParameterValue: "60"
+
+          # Optional: enable delivery logs if you want them
+          CloudWatchLoggingOptions:
+            Enabled: true
+            LogGroupName: /aws/kinesisfirehose/${self:provider.stage}-${env:SERVICE_NAME}
+            LogStreamName: ${env:SERVICE_NAME}-to-s3-${self:provider.stage}
+
+    PipesRole:
+      Type: AWS::IAM::Role
+      Properties:
+        RoleName: ${env:SERVICE_NAME}-pipes-role-${self:provider.stage}
+        AssumeRolePolicyDocument:
+          Version: "2012-10-17"
+          Statement:
+            - Effect: Allow
+              Principal:
+                Service: pipes.amazonaws.com
+              Action: sts:AssumeRole
+        Policies:
+          - PolicyName: pipes-ddb-to-firehose
+            PolicyDocument:
+              Version: "2012-10-17"
+              Statement:
+                - Effect: Allow
+                  Action:
+                    - dynamodb:DescribeStream
+                    - dynamodb:GetRecords
+                    - dynamodb:GetShardIterator
+                    - dynamodb:ListStreams
+                  Resource: ${env:DDB_STREAM_ARN}
+                - Effect: Allow
+                  Action:
+                    - firehose:PutRecord
+                    - firehose:PutRecordBatch
+                  Resource: !GetAtt FirehoseToS3.Arn
+
+    DdbToFirehosePipe:
+      Type: AWS::Pipes::Pipe
+      Properties:
+        Name: ${env:SERVICE_NAME}-${self:provider.stage}
+        RoleArn: !GetAtt PipesRole.Arn
+        Source: ${env:DDB_STREAM_ARN}
+        SourceParameters:
+          DynamoDBStreamParameters:
+            StartingPosition: LATEST
+            BatchSize: 100
+            MaximumBatchingWindowInSeconds: 1
+        Target: !GetAtt FirehoseToS3.Arn
